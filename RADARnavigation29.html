@@ -788,6 +788,7 @@
     });
 
     function finishLoginSuccess() {
+        startAssessmentIntegrityRecording();
         document.getElementById('login-overlay').style.display = 'none';
         document.getElementById('val-wind-spd').innerText = `${Math.round(globalEnv.windDir).toString().padStart(3, '0')}° / ${globalEnv.windSpd.toFixed(1)} m/s`;
         document.getElementById('val-curr-spd').innerText = `${Math.round(globalEnv.currentDir).toString().padStart(3, '0')}° / ${globalEnv.currentSpd.toFixed(1)} kn`;
@@ -933,6 +934,80 @@
     let simTimeSeconds = 0;
     let lastLogTimeSec = 0;
 
+    // Assessment integrity: event-only timestamps, independent of the physics log.
+    // Record only after successful login and until the first simulation finish.
+    // Focus + visibility signals are combined to avoid counting a single exit twice.
+    let assessmentIntegrityRecording = false;
+    let assessmentIntegrityLog = { focusOut: [], fullscreenExit: [] };
+    let assessmentWindowFocused = false;
+    let assessmentWasFocused = false;
+    let assessmentWasFullscreen = false;
+
+    function assessmentIsFullscreen() {
+        return Boolean(document.fullscreenElement || document.webkitFullscreenElement || document.webkitIsFullScreen);
+    }
+
+    function assessmentEventTimestamp() {
+        return {
+            simTimeSec: Number(simTimeSeconds.toFixed(1)),
+            utc: new Date().toISOString()
+        };
+    }
+
+    function startAssessmentIntegrityRecording() {
+        if (assessmentIntegrityRecording) return;
+        assessmentIntegrityLog = { focusOut: [], fullscreenExit: [] };
+        assessmentWindowFocused = document.hasFocus();
+        assessmentWasFocused = assessmentWindowFocused && !document.hidden;
+        assessmentWasFullscreen = assessmentIsFullscreen();
+        assessmentIntegrityRecording = true;
+    }
+
+    function updateAssessmentFocusState() {
+        if (!assessmentIntegrityRecording) return;
+        const focused = assessmentWindowFocused && !document.hidden;
+        if (assessmentWasFocused && !focused) {
+            assessmentIntegrityLog.focusOut.push(assessmentEventTimestamp());
+        }
+        assessmentWasFocused = focused;
+    }
+
+    function updateAssessmentFullscreenState() {
+        if (!assessmentIntegrityRecording) return;
+        const fullscreen = assessmentIsFullscreen();
+        if (assessmentWasFullscreen && !fullscreen) {
+            assessmentIntegrityLog.fullscreenExit.push(assessmentEventTimestamp());
+        }
+        assessmentWasFullscreen = fullscreen;
+    }
+
+    window.addEventListener('blur', e => {
+        if (e.target !== window || !assessmentIntegrityRecording) return;
+        assessmentWindowFocused = false;
+        updateAssessmentFocusState();
+    });
+    window.addEventListener('focus', e => {
+        if (e.target !== window || !assessmentIntegrityRecording) return;
+        assessmentWindowFocused = true;
+        updateAssessmentFocusState();
+    });
+    document.addEventListener('visibilitychange', () => {
+        if (!assessmentIntegrityRecording) return;
+        // On a visible-tab return, reconcile browsers' focus/visibility event order.
+        if (!document.hidden) assessmentWindowFocused = document.hasFocus();
+        updateAssessmentFocusState();
+    });
+    document.addEventListener('fullscreenchange', updateAssessmentFullscreenState);
+    document.addEventListener('webkitfullscreenchange', updateAssessmentFullscreenState);
+
+    function stopAssessmentIntegrityRecording() {
+        assessmentIntegrityRecording = false;
+        return {
+            focusOut: assessmentIntegrityLog.focusOut.slice(),
+            fullscreenExit: assessmentIntegrityLog.fullscreenExit.slice()
+        };
+    }
+
     const os = { 
         x: 0, y: 0, 
         hdg: 0.0, spd: 10.0, cmdSpd: 10.0, sog: 10.0, cog: 0.0, 
@@ -1015,6 +1090,7 @@
 
     function finishSimulationAndSendData() {
         if (isPaused && document.getElementById('finish-overlay').style.display === 'flex') return;
+        const finalIntegrityLog = stopAssessmentIntegrityRecording();
         isPaused = true;
         document.getElementById('finish-overlay').style.display = 'flex';
         
@@ -1062,7 +1138,9 @@
                 const res = await fetch(GOOGLE_SCRIPT_URL, {
                     method: 'POST',
                     headers: { 'Content-Type': 'text/plain' },
-                    body: JSON.stringify(payload),
+                    // The existing RADAR Apps Script saves only data.logData.
+                    // Append one metadata record at upload; do not mutate the live log.
+                    body: JSON.stringify({ ...payload, logData: payload.logData.concat({ integrityLog: finalIntegrityLog }) }),
                     signal: controller.signal
                 });
 
