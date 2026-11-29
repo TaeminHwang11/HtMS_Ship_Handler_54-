@@ -58,11 +58,15 @@
         .left-panel {
             width: 210px; display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
             background: var(--bg-panel); border: 1px solid var(--border-color); padding: 8px; box-sizing: border-box;
-            overflow-y: auto; min-height: 0;
+            overflow-y: hidden; min-height: 0;
         }
-        .left-panel::-webkit-scrollbar { width: 4px; }
-        .left-panel::-webkit-scrollbar-track { background: #111; }
-        .left-panel::-webkit-scrollbar-thumb { background: #555; border-radius: 2px; }
+        .left-panel-content {
+            display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 0;
+            overflow-y: auto;
+        }
+        .left-panel-content::-webkit-scrollbar { width: 4px; }
+        .left-panel-content::-webkit-scrollbar-track { background: #111; }
+        .left-panel-content::-webkit-scrollbar-thumb { background: #555; border-radius: 2px; }
 
         .instrument-box { background: var(--bg-box); border: 1px solid #333; padding: 8px; text-align: center; flex-shrink: 0;}
         .instrument-title { text-align: left; font-size: 11px; color: var(--text-muted); margin-bottom: 3px; font-weight: bold; }
@@ -251,6 +255,7 @@
 
 <div id="ui-container">
     <div class="left-panel">
+        <div class="left-panel-content">
         <div class="instrument-box" style="position:relative;">
             <div style="position:absolute; top:4px; right:4px; font-size:9px; color:#555; font-weight:bold; letter-spacing:1px; pointer-events:none;"></div>
             <div class="instrument-title">GYRO (←, →)</div>
@@ -312,6 +317,7 @@
             </div>
         </div>
         
+        </div><!-- /left-panel-content -->
         <div id="alarm-panel">
             <div class="alarm-header">
                 <span>⚠️ SYSTEM ALARMS</span>
@@ -1026,6 +1032,8 @@
     const shallowAlertStates = new Map();
     const SHALLOW_APPROACH_NM = 0.50;
     const SHALLOW_RELEASE_NM = 0.55;
+    let trainingDraftM = 8.0;
+    let trainingUKCM = 1.5;
     let lastWaypoint = null;
 
     const aisPrefixes = ["MAERSK", "MSC", "CMA CGM", "EVER", "HMM", "ONE", "COSCO", "OOCL"];
@@ -1231,8 +1239,12 @@
                 .filter(p=>Number.isFinite(p.x)&&Number.isFinite(p.y));
             if(pts.length<3)continue;
             const type=String(f.type||'LAND').toUpperCase();
+            // Optional synthetic sounding; Land geometry and rendering are unmodified.
+            const rawDepth = f.depthM !== undefined ? Number(f.depthM)
+                : Number((String(f.name||'').match(/(\d+(?:\.\d+)?)\s*m\b/i)||[])[1]);
             landFeatures.push({id:String(f.id||''),type,radarEcho:f.radarEcho===undefined?type==='LAND':!!f.radarEcho,
-                noGo:f.noGo!==false,points:pts});
+                noGo:f.noGo!==false,points:pts,
+                depthM:Number.isFinite(rawDepth)&&rawDepth>0?rawDepth:null});
         }
         buildLandEchoSamples();
     }
@@ -1350,6 +1362,12 @@
         lastLogTimeSec = 0;
         manualEblOverride = false;
 
+        // 001L synthetic draft info: preserve existing os/targets movement model.
+        // Older edited JSONs may omit trainingInfo; noGo remains authoritative.
+        trainingDraftM = Number(data?.trainingInfo?.ownShipAssumedDraftM) > 0
+            ? Number(data.trainingInfo.ownShipAssumedDraftM) : 8.0;
+        trainingUKCM = Number.isFinite(Number(data?.trainingInfo?.ownShipMinimumUKCM))
+            ? Math.max(0, Number(data.trainingInfo.ownShipMinimumUKCM)) : 1.5;
         // Fix terrain to the same scenario-start OS origin used for targets/waypoints.
         // Never recompute it from the ownship position while underway.
         loadScenarioLand(data, os.x, os.y);
@@ -2330,6 +2348,46 @@
         dispatchArcPlanner(input);
     }
 
+    // No-go check is applied ONLY to ownship. Targets keep their original 001S movement,
+    // and may traverse SHALLOW; both target physics loops remain untouched.
+    function noGoSegmentTouches(a,b,c,d) {
+        const cross=(p,q,r)=>(q.x-p.x)*(r.y-p.y)-(q.y-p.y)*(r.x-p.x);
+        const eps=1e-11;
+        const v1=cross(a,b,c),v2=cross(a,b,d),v3=cross(c,d,a),v4=cross(c,d,b);
+        const between=(p,q,r)=>r.x>=Math.min(p.x,q.x)-eps && r.x<=Math.max(p.x,q.x)+eps &&
+            r.y>=Math.min(p.y,q.y)-eps && r.y<=Math.max(p.y,q.y)+eps;
+        if(Math.abs(v1)<=eps&&between(a,b,c))return true;
+        if(Math.abs(v2)<=eps&&between(a,b,d))return true;
+        if(Math.abs(v3)<=eps&&between(c,d,a))return true;
+        if(Math.abs(v4)<=eps&&between(c,d,b))return true;
+        return ((v1>0)!==(v2>0))&&((v3>0)!==(v4>0));
+    }
+    function noGoHitForOwnship(oldX,oldY,nextX,nextY) {
+        const a={x:oldX,y:oldY},b={x:nextX,y:nextY};
+        for(const f of landFeatures) {
+            if(!f.noGo || f.points.length<3)continue;
+            if(f.type==='SHALLOW' && f.depthM!==null && f.depthM>=trainingDraftM+trainingUKCM)continue;
+            if(f.type!=='LAND' && f.type!=='SHALLOW')continue;
+            if(radarLandInside(nextX,nextY,f.points))return f;
+            for(let j=0;j<f.points.length;j++) {
+                if(noGoSegmentTouches(a,b,f.points[j],f.points[(j+1)%f.points.length]))return f;
+            }
+        }
+        return null;
+    }
+    function reportNoGoAttempt(f) {
+        const id=String(f.id||'UNKNOWN');
+        const idEsc=id.replace(/[&<>"']/g, ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+        const required=(trainingDraftM+trainingUKCM).toFixed(1);
+        const message=f.type==='SHALLOW'
+            ? `⚠️ NO-GO / SHALLOW: ${idEsc} (${f.depthM!==null?f.depthM.toFixed(1)+'m depth; ':'depth unknown; '}draft+UKC ${required}m)`
+            : `⚠️ NO-GO / LAND: ${idEsc} (coast contact prevented)`;
+        if(!alarmLog.includes(message))alarmLog.push(message);
+        checkShallowWaterAlarms();
+        updateAlarmUI();
+        if(!isPaused)window.togglePause();
+    }
+
     function updatePhysics(simDtHours, realDt) {
         let rDiff = os.targetRudder - os.actualRudder;
         let rStep = 2.5 * realDt; 
@@ -2372,12 +2430,15 @@
         os.sog = Math.sqrt(actualVx*actualVx + actualVy*actualVy);
         os.cog = (Math.atan2(actualVx, actualVy) * 180 / Math.PI + 360) % 360;
 
+        const grounding = noGoHitForOwnship(os.x, os.y, os.x + moveX, os.y + moveY);
+        if(grounding) { reportNoGoAttempt(grounding); return; }
+
         os.x += moveX; 
         os.y += moveY;
         os.lat += moveY / 60; 
         os.lon += moveX / (60 * Math.cos(os.lat * Math.PI/180));
         os.latMove = actualVx * Math.cos(osHdgRad) - actualVy * Math.sin(osHdgRad); 
-        // Only SHALLOW proximity/entry warning; do not change ship physics or ARC.
+        // SHALLOW proximity warning after the unchanged valid ownship motion.
         checkShallowWaterAlarms();
 
         if (motionMode === 1) {
