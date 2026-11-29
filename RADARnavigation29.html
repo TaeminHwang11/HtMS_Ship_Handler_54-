@@ -189,6 +189,7 @@
         .icon-btn:hover, .icon-btn.active { background: var(--accent-blue); color: #fff; }
         /* Preserve the original layout while the instructor-only ARC controls are locked. */
         [data-arc-locked] { visibility: hidden; pointer-events: none; }
+        #btn-arc[data-arc-locked] { display: none; }
         #btn-ebl1 { -webkit-touch-callout: none; }
         .icon-btn.alert { background: #444222; color: #ffff55; border-color: #ffff55; }
         
@@ -647,8 +648,8 @@
         <div class="icon-btn" id="btn-offcent" onclick="toggleOffCenter()">Off<br>cent</div>
         <div class="icon-btn active" id="btn-rings" style="font-size:16px;" onclick="toggleRings()">◎</div>
         <div class="icon-btn" id="btn-tgt">TGT</div>
-        <div class="icon-btn" id="btn-arc" data-arc-locked inert onclick="toggleArc()" title="Upgraded ARC: full CPA wall + exact wall crossing + PORT/STBD route-rejoin planning">ARC</div>
         <div class="icon-btn" id="btn-theme" style="font-size:14px;" onclick="toggleTheme()">◑</div>
+        <div class="icon-btn" id="btn-arc" data-arc-locked inert onclick="toggleArc()" title="Upgraded ARC: full CPA wall + exact wall crossing + PORT/STBD route-rejoin planning">ARC</div>
         
         <div class="knob-container">
             <div class="knob" id="brightness-knob"></div>
