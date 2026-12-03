@@ -201,19 +201,14 @@
                 <label>본선 (Own Ship) 선택</label>
                 <div class="custom-select-wrapper">
                     <div class="custom-select-box" onclick="toggleOsDropdown(event)">
-                        <span id="selected-os-text">Cargo Ship 1 (화물선 1)</span>
+                        <span id="selected-os-text">Container Ship 2 (컨테이너선 2)</span>
                         <span style="font-size: 14px;">▼</span>
                     </div>
                     <div class="custom-select-list" id="os-dropdown-list">
-                        <div class="custom-select-item" onclick="selectOs('CargoShip1.glb', 'Cargo Ship 1 (화물선 1)', event)">Cargo Ship 1 (화물선 1)</div>
-                        <div class="custom-select-item" onclick="selectOs('CargoShip2.glb', 'Cargo Ship 2 (화물선 2)', event)">Cargo Ship 2 (화물선 2)</div>
-                        <div class="custom-select-item" onclick="selectOs('ContainerShip1.glb', 'Container Ship 1 (컨테이너선 1)', event)">Container Ship 1 (컨테이너선 1)</div>
                         <div class="custom-select-item" onclick="selectOs('ContainerShip2.glb', 'Container Ship 2 (컨테이너선 2)', event)">Container Ship 2 (컨테이너선 2)</div>
                         <div class="custom-select-item" onclick="selectOs('BulkCarrier.glb', 'Bulk Carrier (벌크선)', event)">Bulk Carrier (벌크선)</div>
                         <div class="custom-select-item" onclick="selectOs('GasCarrier1.glb', 'Gas Carrier (가스운반선)', event)">Gas Carrier (가스운반선)</div>
                         <div class="custom-select-item" onclick="selectOs('PassengerShip1.glb', 'Passenger Ship (여객선)', event)">Passenger Ship (여객선)</div>
-                        <div class="custom-select-item" onclick="selectOs('AircraftCarrier1.glb', 'Aircraft Carrier (항공모함)', event)">Aircraft Carrier (항공모함)</div>
-                        <div class="custom-select-item" onclick="selectOs('SteamShip.glb', 'Steam Ship (증기선)', event)">Steam Ship (증기선)</div>
                         <div class="custom-select-item" onclick="selectOs('FishingBoat1.glb', 'Fishing Boat (어선)', event)">Fishing Boat (어선)</div>
                     </div>
                 </div>
@@ -421,11 +416,56 @@
         // 페이지 로드 시 시나리오 목록 가져오기 실행
         fetchScenarioList();
 
+        // This Mokpo 3D version reads only the five user-supplied vessel models.
         const modelFiles = [
-            "Models/AircraftCarrier1.glb", "Models/BulkCarrier.glb", "Models/CargoShip1.glb", "Models/CargoShip2.glb", 
-            "Models/ContainerShip1.glb", "Models/ContainerShip2.glb", "Models/FishingBoat1.glb", "Models/GasCarrier1.glb", 
-            "Models/PassengerShip1.glb", "Models/SteamShip.glb"
+            "Models/ContainerShip2.glb",
+            "Models/FishingBoat1.glb",
+            "Models/PassengerShip1.glb",
+            "Models/BulkCarrier.glb",
+            "Models/GasCarrier1.glb"
         ];
+
+        // Preserve scenario compatibility without loading any of the removed GLB files.
+        // Old/related type names are redirected to one of the five retained models.
+        function resolveRetainedModelFile(typeName, loadedFiles = []) {
+            const raw = String(typeName || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+            const choose = fileName => loadedFiles.includes(fileName) ? fileName : null;
+            if (!raw) return null;
+            if (raw.includes('fish')) return choose('FishingBoat1.glb');
+            if (raw.includes('passenger') || raw.includes('ferry') || raw.includes('cruise') || raw.includes('steam')) return choose('PassengerShip1.glb');
+            if (raw.includes('bulk')) return choose('BulkCarrier.glb');
+            if (raw.includes('gas') || raw.includes('lng') || raw.includes('lpg') || raw.includes('tanker')) return choose('GasCarrier1.glb');
+            if (raw.includes('container') || raw.includes('cargo') || raw.includes('aircraft') || raw.includes('carrier')) return choose('ContainerShip2.glb');
+            return loadedFiles.find(name => name.toLowerCase().replace(/[^a-z0-9]/g, '').includes(raw)) || null;
+        }
+
+        // Use opaque, visible meshes for scale/centering. Transparent billboards or
+        // fully invisible helper meshes remain rendered, but cannot enlarge the size box.
+        function getSafeModelBounds(root) {
+            root.updateMatrixWorld(true);
+            const allBox = new THREE.Box3().setFromObject(root);
+            const opaqueBox = new THREE.Box3();
+            let hasOpaqueBounds = false;
+
+            root.traverse(child => {
+                if (!child || !child.isMesh || child.visible === false || !child.geometry) return;
+                const materials = Array.isArray(child.material) ? child.material : [child.material];
+                const hasOpaqueMaterial = materials.some(material => {
+                    if (!material || material.visible === false) return false;
+                    const opacity = Number.isFinite(Number(material.opacity)) ? Number(material.opacity) : 1;
+                    return opacity > 0.05 && material.transparent !== true;
+                });
+                if (!hasOpaqueMaterial) return;
+
+                if (!child.geometry.boundingBox) child.geometry.computeBoundingBox();
+                if (!child.geometry.boundingBox || child.geometry.boundingBox.isEmpty()) return;
+                opaqueBox.union(child.geometry.boundingBox.clone().applyMatrix4(child.matrixWorld));
+                hasOpaqueBounds = true;
+            });
+
+            const scaleBox = hasOpaqueBounds && !opaqueBox.isEmpty() ? opaqueBox : allBox;
+            return { allBox, scaleBox, usedOpaqueBounds: scaleBox === opaqueBox };
+        }
         
         // 하늘 이미지 리스트 및 캐시 객체 추가
         const skyList = [
@@ -441,7 +481,7 @@
         // ==========================================
         // 2. GLOBAL VARIABLES
         // ==========================================
-        let MAIN_OS_FILE = "CargoShip1.glb"; 
+        let MAIN_OS_FILE = "ContainerShip2.glb"; 
         let studentInfo = { id: "", name: "" };
         let parsedModels = {}; 
         let logData = [];
@@ -1544,23 +1584,39 @@
                             gltfLoader.load(GITHUB_BASE_URL + filePath, resolve, undefined, reject);
                         });
 
-                        const rawModel = gltf.scene; rawModel.updateMatrixWorld(true);
-                        const box = new THREE.Box3().setFromObject(rawModel); 
-                        const size = new THREE.Vector3(); box.getSize(size); 
+                        const rawModel = gltf.scene;
+                        const boundsInfo = getSafeModelBounds(rawModel);
+                        const box = boundsInfo.scaleBox;
+                        const size = new THREE.Vector3(); box.getSize(size);
                         const center = new THREE.Vector3(); box.getCenter(center);
-                        
-                        if (!isFinite(size.x) || size.x === 0) size.set(100, 100, 100); 
-                        if (!isFinite(center.x)) center.set(0, 0, 0);
-                        
-                        rawModel.position.set(-center.x, -center.y, -center.z); 
-                        const maxDim = Math.max(size.x, size.y, size.z); 
-                        const scale = 150 / maxDim;
-                        const wrapper = new THREE.Group(); 
-                        wrapper.add(rawModel); 
+
+                        if (!isFinite(size.x) || !isFinite(size.y) || !isFinite(size.z) || Math.max(size.x, size.y, size.z) <= 0) {
+                            size.set(100, 100, 100);
+                            center.set(0, 0, 0);
+                        }
+                        if (!isFinite(center.x) || !isFinite(center.y) || !isFinite(center.z)) center.set(0, 0, 0);
+
+                        rawModel.position.set(-center.x, -center.y, -center.z);
+                        const fileName = filePath.split('/').pop();
+                        const maxDim = Math.max(size.x, size.y, size.z);
+                        const horizontalLengthDim = Math.max(size.x, size.z);
+                        // ContainerShip2 only: 350 m LOA at 400 scenario units per nautical mile.
+                        // The other four retained models keep their existing display-size rule.
+                        const scale = fileName === 'ContainerShip2.glb'
+                            ? (350 * 400 / 1852) / Math.max(horizontalLengthDim, 1e-9)
+                            : 150 / maxDim;
+                        const wrapper = new THREE.Group();
+                        wrapper.add(rawModel);
                         wrapper.scale.set(scale, scale, scale);
-                        
-                        const fileName = filePath.split('/').pop(); 
-                        parsedModels[fileName] = { group: wrapper, height: size.y * scale };
+
+                        parsedModels[fileName] = {
+                            group: wrapper,
+                            height: size.y * scale,
+                            sourceSize: { x: size.x, y: size.y, z: size.z },
+                            usedOpaqueBounds: boundsInfo.usedOpaqueBounds
+                        };
+                        console.info(`[MODEL BOUNDS] ${fileName}`, parsedModels[fileName].sourceSize,
+                            boundsInfo.usedOpaqueBounds ? 'opaque-visible bounds' : 'all bounds');
                         return true;
                     } catch (err) {
                         attempt++;
@@ -1688,7 +1744,10 @@
                         if (loadedScenarioConfig.os.waypoints && Array.isArray(loadedScenarioConfig.os.waypoints)) { loadedScenarioConfig.os.waypoints.forEach(wp => { shipPhysics.wps.push({ x: wp.x || 0, z: wp.z || 0 }); }); }
                     }
                     if (loadedScenarioConfig.targets) {
-                        loadedScenarioConfig.targets.forEach(t => { let explicitFile = null; if (t.type) explicitFile = filesList.find(name => name.includes(t.type)) || null; createTarget(t.x ?? 0, t.z ?? -1000, t.hdg ?? 180, t.spd ?? 15, explicitFile, t.waypoints); });
+                        loadedScenarioConfig.targets.forEach(t => {
+                            const explicitFile = t.type ? resolveRetainedModelFile(t.type, filesList) : null;
+                            createTarget(t.x ?? 0, t.z ?? -1000, t.hdg ?? 180, t.spd ?? 15, explicitFile, t.waypoints);
+                        });
                     }
                     if (loadedScenarioConfig.environment) {
                         if (loadedScenarioConfig.environment.wind) {
