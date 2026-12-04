@@ -3668,7 +3668,7 @@ const FEATURES=[
 ];
 const FEAT=Object.fromEntries(FEATURES.map(f=>[f.id,f]));
 const createDefault=()=>({
- version:9,weights:Object.fromEntries(FEATURES.map(f=>[f.id,1])),
+ version:10,weights:Object.fromEntries(FEATURES.map(f=>[f.id,1])),
  ranges:Object.fromEntries(FEATURES.map(f=>[f.id,{mode:f.mode,good:f.good,bad:f.bad}])),
  scenarioRanges:{}, // Per-scenario feature scoring settings. Old global ranges are the fallback.
  
@@ -3917,7 +3917,7 @@ function restore(){
    config.rules.requireGoal=false;
   }
   upgradeMeanCPARanges(config,oldVersion);
-  config.version=9;
+  config.version=10;
   records=(Array.isArray(s.records)?s.records:[]).filter(r=>r&&r.id&&r.sid&&r.scenario).map(migrateLegacyRun);
   resultsById.clear();records.forEach(r=>resultsById.set(r.id,r));
   scenarioMap=new Map((s.scenarios||[]).filter(x=>Array.isArray(x)&&x.length===2));
@@ -4172,25 +4172,55 @@ function naturalBounds(run,feat){
  }
 }
 // Distribution is strictly scoped to an individual scenario (001 != 001S != 001L, etc.).
-// Only evaluable runs participate; repeated valid attempts remain included, as in v6.
+// Only evaluable runs participate; repeated valid attempts remain included.
+// In observed mode, equal raw values get the same midrank percentile. The best
+// and worst observed tie groups are anchored at 100 and 0 respectively. The
+// distance between numeric observations never changes their relative scores.
 function populationStats(fid,scenario){
  const key=String(scenario||'')+'|'+fid;
  if(populationCache.has(key))return populationCache.get(key);
- let low=Infinity,high=-Infinity,count=0;
+ const values=[];
  for(const r of records){
   if(r.scenario!==scenario||r.invalid?.length||r.review?.length)continue;
   const value=metricScoreInput(r,fid);
-  if(!valid(value))continue;
-  low=Math.min(low,value);high=Math.max(high,value);count++;
+  if(valid(value))values.push(value);
  }
- const result=count?{low,high,count}:null;
+ values.sort((a,b)=>a-b);
+ const count=values.length,low=count?values[0]:Infinity,high=count?values[count-1]:-Infinity;
+ let minTies=0,maxTies=0;
+ if(count){
+  while(minTies<count&&values[minTies]===low)minTies++;
+  while(maxTies<count&&values[count-1-maxTies]===high)maxTies++;
+ }
+ const result=count?{low,high,count,values,
+  minMidrank:(minTies-1)/2,
+  maxMidrank:(2*count-maxTies-1)/2}:null;
  populationCache.set(key,result);
  return result;
 }
+// For the unchanged '분포 반영' -> MANUAL action, expose raw endpoints only.
 function populationBounds(fid,scenario){
  const s=populationStats(fid,scenario);
  if(!s||s.count<2||s.high-s.low<1e-10)return null;
  const f=FEAT[fid];return f.direction==='higher'?{bad:s.low,good:s.high}:{bad:s.high,good:s.low};
+}
+// Percentile rank with midrank ties, stretched to the observed best/worst
+// tie-group midranks. Binary searches allow O(log n) grading per raw value.
+function populationPercentileScore(fid,scenario,raw){
+ const stats=populationStats(fid,scenario);
+ if(!stats||stats.count<2||stats.high-stats.low<1e-10)return null;
+ const sorted=stats.values,n=stats.count;
+ let left=0,right=n;
+ while(left<right){const mid=(left+right)>>1;if(sorted[mid]<raw)left=mid+1;else right=mid;}
+ const first=left;
+ left=first;right=n;
+ while(left<right){const mid=(left+right)>>1;if(sorted[mid]<=raw)left=mid+1;else right=mid;}
+ const lastExclusive=left;
+ const midrank=(first+lastExclusive-1)/2;
+ const span=stats.maxMidrank-stats.minMidrank;
+ if(span<=1e-12)return null;
+ const pct=clamp((midrank-stats.minMidrank)/span,0,1);
+ return 100*(FEAT[fid].direction==='higher'?pct:1-pct);
 }
 function scoreSetting(fid,scenario){
  return config.scenarioRanges?.[scenario]?.[fid] || config.ranges[fid] || {};
@@ -4199,7 +4229,8 @@ function featureScore(run,fid){
  const raw=metricScoreInput(run,fid);if(!valid(raw))return null;
  if(run.targetCount===0&&['collision','underSafe','deficit','minCPA','meanCPA','closeSeconds','riskSeconds','reentries'].includes(fid))return null;
  const setting=scoreSetting(fid,run.scenario),mode=setting.mode||FEAT[fid].mode;
- let bounds=mode==='natural'?naturalBounds(run,FEAT[fid]):mode==='observed'?populationBounds(fid,run.scenario):{good:num(setting.good),bad:num(setting.bad)};
+ if(mode==='observed')return populationPercentileScore(fid,run.scenario,raw);
+ const bounds=mode==='natural'?naturalBounds(run,FEAT[fid]):{good:num(setting.good),bad:num(setting.bad)};
  if(!bounds||!valid(bounds.good)||!valid(bounds.bad)||Math.abs(bounds.good-bounds.bad)<1e-12)return null;
  return clamp(100*(raw-bounds.bad)/(bounds.good-bounds.bad),0,100);
 }
@@ -4580,14 +4611,14 @@ function settingRow(f){
   <td><input type="number" step="any" data-setting="good" data-feature="${f.id}" value="${esc(shownGood)}" placeholder="—" ${readOnly}></td>
   <td><input type="number" step="any" data-setting="bad" data-feature="${f.id}" value="${esc(shownBad)}" placeholder="—" ${readOnly}></td>
   <td>${stats?`${format(stats.low,3)} ~ ${format(stats.high,3)} <span class="grade-muted">(${stats.count}회)</span>`:'—'}</td>
-  <td><button class="grade-btn" data-fill-range="${f.id}" ${!bounds?'disabled':''}>분포 반영</button>${own?` <button class="grade-btn" data-reset-range="${f.id}" title="이 시나리오의 개별 설정을 없애고 이전 공통 설정 사용">개별 기준 해제</button>`:''}</td></tr>`;
+  <td><button class="grade-btn" data-fill-range="${f.id}" title="현재 최솟값·최댓값을 직접입력 기준으로 복사합니다. 백분위 방식은 아닙니다." ${!bounds?'disabled':''}>분포 반영</button>${own?` <button class="grade-btn" data-reset-range="${f.id}" title="이 시나리오의 개별 설정을 없애고 이전 공통 설정 사용">개별 기준 해제</button>`:''}</td></tr>`;
 }
 function settingsFeatures(){
  const key=selectedSettingsScenario();
- return `<p class="grade-help"><b>시나리오별 환산 기준:</b> 학생 분포는 <b>같은 시나리오</b>의 평가 유효 시행에서만 최솟값·최댓값을 계산합니다(반복 유효 시행 포함). 001/001S/001L/002/003/004를 서로 섞지 않습니다. <b>분포 반영</b>은 아래에서 선택한 시나리오의 현재 분포를 직접입력 기준으로 고정하며 다른 시나리오에는 영향을 주지 않습니다. 가중치는 모든 시나리오에 공통 적용됩니다.</p>
+ return `<p class="grade-help"><b>시나리오별 백분위 상대평가:</b> <b>학생 분포</b> 모드는 같은 시나리오의 모든 유효 시행을 특성별로 정렬하고, <b>동점은 평균순위</b>로 처리하여 가장 좋은 집단 100점·가장 나쁜 집단 0점 사이의 백분위 점수로 환산합니다. <b>실제 수치 간격·극단값의 크기는 점수 간격을 왜곡하지 않습니다.</b> 수업이 달라도 같은 시나리오의 유효 시행을 통합하며, 반복 유효 시행도 포함합니다. 001/001S/001L/002/003/004는 서로 섞지 않습니다. 가중치는 모든 시나리오에 공통 적용됩니다. <b>분포 반영</b>은 기존 기능대로 최솟값·최댓값을 <b>직접입력(선형 환산)</b> 기준으로 복사하므로, 백분위 평가를 유지하려면 클릭하지 마세요.</p>
  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0"><label for="grade-settings-scenario" style="font-size:12px;font-weight:700;color:#c6e8f1">환산 기준을 확인·설정할 시나리오</label><select id="grade-settings-scenario" style="width:175px">${allScenarioKeys().map(k=>`<option value="${esc(k)}" ${key===k?'selected':''}>${esc(k)}</option>`).join('')}</select><span class="grade-muted">선택 시나리오: ${esc(key)} · 자연범위/학생 분포/직접입력 지정 가능</span></div>
  <table class="grade-settings-table"><thead><tr><th>평가특성 (마우스를 올리면 설명)</th><th>단위</th><th>공통 가중치</th><th>${esc(key)} 환산방식</th><th>100점 원시값</th><th>0점 원시값</th><th>${esc(key)} 유효 시행 최소~최대</th><th>${esc(key)} 분포 고정</th></tr></thead><tbody>${FEATURES.map(settingRow).join('')}</tbody></table>
- <p class="grade-help"><b>평균 통과거리:</b> 타선별 최소거리의 평균을 구하는 원시값 추출 방식은 그대로 유지합니다. <b>평균 통과거리가 클수록 높은 점수</b>를 받으며, 기준 안전거리보다 가까운 쪽이 더 유리해지는 절대편차 채점은 사용하지 않습니다. 학생분포/분포 반영/직접입력의 범위는 모두 <b>원시 평균 통과거리(NM)</b>를 뜻합니다. 시나리오 안전거리는 '시나리오별 항목'에서 별도로 설정하며 안전거리 미달 관련 평가특성은 기존대로 유지합니다.</p><p class="grade-help">선택한 시나리오에 개별 설정이 없으면 기존 공통 환산설정을 그대로 사용합니다. <b>학생 분포</b>는 파일 추가·삭제 시 자동 갱신되며, 최솟값과 최댓값이 동일하거나 유효 자료가 2회 미만이면 그 특성의 분포 점수는 계산하지 않습니다.</p>`;
+ <p class="grade-help"><b>평균 통과거리:</b> 타선별 최소거리의 평균을 구하는 원시값 추출 방식은 그대로 유지합니다. <b>평균 통과거리가 클수록 높은 점수</b>를 받으며, 기준 안전거리보다 가까운 쪽이 더 유리해지는 절대편차 채점은 사용하지 않습니다. 학생분포/분포 반영/직접입력의 범위는 모두 <b>원시 평균 통과거리(NM)</b>를 뜻합니다. 시나리오 안전거리는 '시나리오별 항목'에서 별도로 설정하며 안전거리 미달 관련 평가특성은 기존대로 유지합니다.</p><p class="grade-help">선택한 시나리오에 개별 설정이 없으면 기존 공통 환산설정을 그대로 사용합니다. <b>학생 분포(백분위)</b>는 파일 추가·삭제 시 자동 갱신되며, 같은 원시값은 같은 점수를 받습니다. 비교값이 모두 동일하거나 유효 자료가 2회 미만이면 상대적 차이를 판단할 수 없어 해당 특성 점수는 계산하지 않습니다.</p>`;
 }
 function settingsScenarios(){
  const keys=allScenarioKeys();
@@ -4790,14 +4821,14 @@ async function readBackup(file,kind){
     training:{...defaults.training,...data.training},rules:{...defaults.rules,...data.rules},exams:{...defaults.exams,...data.exams}};
    if(Number(data.version||4)<5){config.rules.speedMargin=10;config.rules.requireGoal=false;config.rules.goalRadiusNM=.3;}
    upgradeMeanCPARanges(config,Number(data.version)||4);
-   config.version=9;
+   config.version=10;
   }else{
    if(!Array.isArray(data?.records)||!data?.config)throw new Error('성적 데이터 백업이 아닙니다.');
    if(!confirm(`기존 시행 ${records.length}회를 백업의 ${data.records.length}회로 대체하시겠습니까?`))return;
    config={...createDefault(),...data.config};
    if(Number(data.config.version||4)<5){config.rules={...config.rules,speedMargin:10,requireGoal:false,goalRadiusNM:.3};}
    upgradeMeanCPARanges(config,Number(data.config.version)||4);
-   config.version=9;records=data.records.filter(r=>r.sid&&r.scenario&&r.id).map(migrateLegacyRun);
+   config.version=10;records=data.records.filter(r=>r.sid&&r.scenario&&r.id).map(migrateLegacyRun);
    scenarioMap=new Map((data.scenarios||[]).filter(x=>Array.isArray(x)&&x.length===2));
    resultsById.clear();records.forEach(r=>resultsById.set(r.id,r));
    if(Array.isArray(data.sourceOS)&&data.sourceOS.length){
@@ -4881,8 +4912,8 @@ function createGradeWorkbook(){
   ...keys.flatMap(k=>FEATURES.map(f=>{
    const c=scoreSetting(f.id,k),mode=c.mode||f.mode,stat=populationStats(f.id,k);
    const bounds=mode==='observed'?populationBounds(f.id,k):mode==='manual'?{good:num(c.good),bad:num(c.bad)}:null;
-   const range=bounds?`100점:${bounds.good}, 0점:${bounds.bad}`:'자연범위(시행마다 상이) 또는 분포 산출 불가';
-   return ['시나리오별 환산',`${k} / ${f.name}`,mode,`${range}; 유효 분포 ${stat?.count||0}회; ${config.scenarioRanges?.[k]?.[f.id]?'시나리오 개별설정':'기본설정 적용'}`];
+   const range=bounds?`100점 끝값:${bounds.good}, 0점 끝값:${bounds.bad}`:'자연범위(시행마다 상이) 또는 분포 산출 불가';
+   return ['시나리오별 환산',`${k} / ${f.name}`,mode,`${mode==='observed'?'백분위(동점 평균순위), ':''}${range}; 유효 분포 ${stat?.count||0}회; ${config.scenarioRanges?.[k]?.[f.id]?'시나리오 개별설정':'기본설정 적용'}`];
   })),
   ...keys.map(k=>['시나리오',k,cfgScenario(k).safe,`적용특성: ${cfgScenario(k).enabled.join(',')}`]),
   ...Object.entries(config.training).filter(([k])=>k!=='override').map(([k,v])=>['반복훈련',k,String(v),'']),
