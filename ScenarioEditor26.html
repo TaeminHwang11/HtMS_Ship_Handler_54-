@@ -527,6 +527,7 @@
   <div class="grade-side-label">③ 학생 결과 JSON (본선 기록만 사용)</div>
   <div class="grade-side-actions"><button class="grade-btn grade-primary" id="grade-load-results">로컬 파일 선택</button><button class="grade-btn" id="grade-load-folder">폴더 선택</button></div>
   <div class="grade-side-actions"><button class="grade-btn" id="grade-results-drive-list">Drive 결과 목록</button></div>
+  <div class="grade-side-actions"><button class="grade-btn grade-full" id="grade-reset-calculation" title="등록된 시행을 보존한 채 원본 OS 기록에서 모든 특성·제외사유를 재추출하고 학생분포·종합점수를 다시 계산합니다.">전체 계산 리셋 · 재분석 (기록 유지)</button></div>
   <input hidden type="file" id="grade-result-files" accept=".json" multiple>
   <input hidden type="file" id="grade-folder-files" webkitdirectory multiple>
   <div class="grade-drive-area" id="grade-result-drive-area" hidden><select id="grade-result-drive-select" multiple size="7"></select><div class="grade-side-actions"><button class="grade-btn" id="grade-results-drive-load">선택 파일 분석</button><button class="grade-btn" id="grade-results-drive-all">목록 전체 분석</button></div></div>
@@ -4252,7 +4253,7 @@ function runStatus(r){
 }
 // Recompute ALL 13 raw metrics from the source, without reusing stale exclusions.
 // The source is stored locally as ownship-only states, not 3D/Radar target logs.
-async function reanalyzeAll(keys=null){
+async function reanalyzeAll(keys=null,preserveUnavailable=false){
  if(busy){notify('이미 분석 작업이 진행 중입니다.',true);return;}
  busy=true;cancel=false;$('grade-stop').disabled=false;
  const list=records.filter(r=>!keys||keys.has(r.scenario));
@@ -4262,8 +4263,14 @@ async function reanalyzeAll(keys=null){
   if(cancel)break;
   const old=list[i],scene=scenarioMap.get(old.scenario),os=await loadOS(old.id);
   if(!scene||!os){
-   if(!old.review?.length)old.review=[];
-   if(!old.review.some(w=>w.includes('원본')))old.review.push(!scene?'시나리오 JSON을 다시 불러와야 재분석 가능':'원본 결과 JSON을 다시 불러와야 재분석 가능');
+   // Imports/reset must not destroy valid saved grades simply because a previous
+   // browser session or a basic backup did not retain the original OS samples.
+   // Report these as unverified and ask for a source re-import; do not pretend
+   // they were recalculated. Strict settings-rule reanalysis retains its behavior.
+   if(!preserveUnavailable){
+    if(!old.review?.length)old.review=[];
+    if(!old.review.some(w=>w.includes('원본')))old.review.push(!scene?'시나리오 JSON을 다시 불러와야 재분석 가능':'원본 결과 JSON을 다시 불러와야 재분석 가능');
+   }
    missing++;
   }else{
    try{
@@ -4277,7 +4284,7 @@ async function reanalyzeAll(keys=null){
   }
  }
  busy=false;$('grade-stop').disabled=true;$('grade-progressbar').value=0;
- persist();render();notify(`재분석 완료: 재계산 ${done} · 원본/시나리오 재업로드 필요 ${missing} · 오류 ${failed}`);
+ persist();render();notify(`재분석 완료: 재계산 ${done} · 원본/시나리오 재업로드 필요 ${missing}${preserveUnavailable&&missing?' (기존 결과 유지·미검증)':''} · 오류 ${failed}`);
 }
 function runsOf(sid,scenario){return records.filter(r=>r.sid===sid&&r.scenario===scenario);}
 function practiceCount(sid,key){
@@ -4333,14 +4340,19 @@ function classesForStudent(sid){
  return courseNames().filter(c=>(config.rosters[c]?.students||[]).some(x=>x.sid===String(sid)));
 }
 function courseForStudent(sid,filter='ALL'){
- const mid=scenarioGrade(sid,'001').score;
  const classes=filter!=='ALL'&&filter!=='NONE'?[filter]:classesForStudent(sid);
+ const hasRequiredCourse=classes.length>0;
+ const midRaw=scenarioGrade(sid,'001').score;
+ const mid=hasRequiredCourse?(valid(midRaw)?midRaw:0):midRaw;
  let keys=[];
- if(classes.length)keys=[...new Set(classes.flatMap(c=>keyForClass(c)))];
+ if(hasRequiredCourse)keys=[...new Set(classes.flatMap(c=>keyForClass(c)))];
  else keys=allScenarioKeys().filter(k=>k!=='001');
- const grades=keys.map(k=>scenarioGrade(sid,k).score).filter(valid);
- const final=grades.length?grades.reduce((a,b)=>a+b,0)/grades.length:null;
- const missing=keys.filter(k=>!valid(scenarioGrade(sid,k).score));
+ // Every required final scenario has the same denominator, including missing scores (= 0).
+ // Unknown/unregistered students have no imposed scenario obligations.
+ const grades=keys.map(k=>scenarioGrade(sid,k).score);
+ const counted=hasRequiredCourse?grades.map(g=>valid(g)?g:0):grades.filter(valid);
+ const final=counted.length?counted.reduce((a,b)=>a+b,0)/counted.length:null;
+ const missing=keys.filter((k,i)=>!valid(grades[i]));
  const mw=clamp(Number(config.exams.midWeight)||0,0,100),fw=clamp(Number(config.exams.finalWeight)||0,0,100);
  let total=null;
  if((!config.exams.requireMidAndFinal||(valid(mid)&&valid(final)))&&(mw*Number(valid(mid))+fw*Number(valid(final))>0)){
@@ -4378,18 +4390,18 @@ function visibleStudents(){
  return current;
 }
 function scoreHTML(value){return valid(value)?`<span class="grade-strong">${format(value,1)}</span>`:'<span class="grade-neutral">—</span>';}
-function scenarioCell(sid,key,countsForCourse=true){
+function scenarioCell(sid,key,countsForCourse=true,requiredForCourse=false){
  const list=runsOf(sid,key);
  // Keep the underlying run scores for analysis, but never display them as course grades.
  if(!countsForCourse)return `<span class="grade-neutral" title="선택한 수업의 중간·기말 성적에 포함되지 않는 시나리오">성적 미반영</span>${list.length?`<span class="grade-attempt">기록 ${list.length}회 보존</span>`:''}`;
  const g=scenarioGrade(sid,key);
- if(!list.length)return '<span class="grade-neutral">—</span>';
+ if(!list.length)return requiredForCourse?'<span class="grade-strong">0.0</span><span class="grade-attempt">미응시 · 0점 반영</span>':'<span class="grade-neutral">—</span>';
  const excluded=list.filter(r=>r.invalid?.length).length;
  if(g.score===null){
   const excluded=list.filter(r=>r.invalid?.length).length,review=list.filter(r=>r.review?.length).length;
   const none=list.length-excluded-review;
   const label=review?'재분석 필요':excluded&&!none?'평가 제외':'점수 미산출';
-  return `<span class="${label==='평가 제외'?'grade-excluded':'grade-neutral'}">${label}</span><span class="grade-attempt">${list.length}회 중 유효 0회${review?` · 재분석 ${review}`:''}</span>`;
+  return `${requiredForCourse?'<span class="grade-strong">0.0</span> · ':''}<span class="${label==='평가 제외'?'grade-excluded':'grade-neutral'}">${label}</span><span class="grade-attempt">${list.length}회 중 유효 0회${review?` · 재분석 ${review}`:''}${requiredForCourse?' · 0점 반영':''}</span>`;
  }
  const averageLabel=g.averagedCount>=10?'상위 10회 평균':`${g.averagedCount}회 평균`;
  return `${scoreHTML(g.score)}<span class="grade-attempt">총 ${list.length}회${excluded?` · 유효 ${g.real}회 · 제외 ${excluded}`:''} · ${averageLabel}</span>`;
@@ -4415,7 +4427,7 @@ function renderTable(){
   if(expandedSid===s.sid)tr.className='grade-selected';
   const assigned=classesForStudent(s.sid),courses=s.course;
   const credited=new Set(['001',...courses.keys]);
-  tr.innerHTML=`<td>${esc(s.sid)}</td><td>${esc(s.name)}</td><td>${assigned.length?esc(assigned.join(', ')):'<span class="grade-muted">미등록</span>'}</td><td>${s.rank||'—'}</td><td>${scoreHTML(courses.mid)}</td>${displayed.map(k=>`<td>${scenarioCell(s.sid,k,credited.has(k))}</td>`).join('')}<td>${scoreHTML(courses.final)}${courses.missing.length?`<span class="grade-attempt">미응시 ${courses.missing.length}개</span>`:''}</td><td>${scoreHTML(courses.total)}</td>`;
+  tr.innerHTML=`<td>${esc(s.sid)}</td><td>${esc(s.name)}</td><td>${assigned.length?esc(assigned.join(', ')):'<span class="grade-muted">미등록</span>'}</td><td>${s.rank||'—'}</td><td>${scoreHTML(courses.mid)}</td>${displayed.map(k=>`<td>${scenarioCell(s.sid,k,credited.has(k),assigned.length>0)}</td>`).join('')}<td>${scoreHTML(courses.final)}${courses.missing.length?`<span class="grade-attempt">미응시 ${courses.missing.length}개</span>`:''}</td><td>${scoreHTML(courses.total)}</td>`;
   tr.addEventListener('dblclick',()=>{expandedSid=s.sid;render();$('grade-student-detail').scrollTop=0;});
   fragment.appendChild(tr);
  }
@@ -4483,7 +4495,6 @@ function notify(text,error=false){$('grade-progress').textContent=text;$('grade-
 function pauseUI(){return new Promise(resolve=>setTimeout(resolve,0));}
 async function addRecord(meta,data,scene){
  const id=calcId(meta),previous=resultsById.get(id);
- if(previous&&Number(previous.ruleVersion)>=5&&!previous.review?.length&&!previous.wpReview&&!previous.legacy)return 'duplicate';
  const own=readOwnship(data,scene);const record=analyzeRun(meta,{_cachedOS:own},scene);
  await storeOS(id,own);
  if(previous){Object.assign(previous,record);return previous.invalid.length?'excluded':'updated';}
@@ -4500,38 +4511,40 @@ async function importScenarios(files){
  }
  persist();renderAudit();render();notify(`시나리오 ${added}개 불러옴${failed?` · 실패 ${failed}개`:''}.`);
  if(pending.length){const p=pending.slice();pending=[];await importResults(p);}
- if(added&&records.length)await reanalyzeAll(new Set(files.map(f=>scenarioId(f.name)).filter(Boolean)));
+ else if(added&&records.length)await reanalyzeAll(null,true);
 
 }
 async function importResults(files){
  if(busy){notify('이미 분석 작업이 진행 중입니다.',true);return;}
  busy=true;cancel=false;$('grade-stop').disabled=false;
  const cleanFiles=files.filter(f=>/\.json$/i.test(f.name));
- let ok=0,excluded=0,fail=0,duplicate=0,missing=0;
+ let ok=0,updated=0,excluded=0,fail=0,missing=0;
  $('grade-progressbar').max=Math.max(1,cleanFiles.length);
  for(let i=0;i<cleanFiles.length;i++){
   if(cancel)break;
   const file=cleanFiles[i],meta=parseIdentity(file.name);
   try{
    if(!meta.valid){fail++;continue;}
-   const id=calcId(meta);
-   if(resultsById.has(id) && Number(resultsById.get(id).ruleVersion)>=5&&!resultsById.get(id).review?.length&&!resultsById.get(id).wpReview&&!resultsById.get(id).legacy){duplicate++;continue;}
    const scene=scenarioMap.get(meta.scenario);
    if(!scene){pending.push(file);missing++;continue;}
    const data=parseString(await file.text());
    const result=await addRecord(meta,data,scene);
-   if(result==='ok'||result==='updated')ok++;else if(result==='excluded')excluded++;else duplicate++;
+   if(result==='ok')ok++;else if(result==='updated')updated++;else if(result==='excluded')excluded++;
   }catch(err){console.warn('Grade result error:',file.name,err);fail++;}
   if(i%3===0||i===cleanFiles.length-1){
    $('grade-progressbar').value=i+1;
-   notify(`처리 ${i+1}/${cleanFiles.length} · 유효 ${ok} · 제외 ${excluded} · 보류 ${missing} · 중복 ${duplicate} · 오류 ${fail}`);
+   notify(`처리 ${i+1}/${cleanFiles.length} · 유효 ${ok} · 제외 ${excluded} · 보류 ${missing} · 갱신 ${updated} · 오류 ${fail}`);
    if(i%50===0) {persist();render();}
    if(i%5===0) await pauseUI();
   }
  }
+ const interrupted=cancel;
  persist();render();busy=false;$('grade-stop').disabled=true;
- notify(`분석 ${cancel?'중단':'완료'}: 유효 ${ok} · 제외 ${excluded} · 시나리오 대기 ${missing} · 중복 ${duplicate} · 오류 ${fail}`);
  $('grade-progressbar').value=0;
+ if(!interrupted&&records.length){
+  notify(`파일 신규 ${ok} · 갱신 ${updated} · 제외 ${excluded} · 시나리오 대기 ${missing} · 오류 ${fail} · 보관된 모든 시행 재계산 중`);
+  await reanalyzeAll(null,true);
+ }else notify(`분석 ${interrupted?'중단':'완료'}: 신규 ${ok} · 갱신 ${updated} · 제외 ${excluded} · 시나리오 대기 ${missing} · 오류 ${fail}${interrupted?' · 전체 재계산 미실시':''}`);
 }
 async function loadDriveList(url,selectId,areaId,type){
  if(busy)return;
@@ -4565,7 +4578,7 @@ async function importDriveScenarios(all=false){
  }
  persist();renderAudit();render();notify(`Drive 시나리오 ${n}개 로드, 오류 ${e}개`);
  if(pending.length){const p=pending.slice();pending=[];await importResults(p);}
- if(n&&records.length)await reanalyzeAll(new Set(opts.map(opt=>scenarioId(opt.text)).filter(Boolean)));
+ else if(n&&records.length)await reanalyzeAll(null,true);
 
 }
 async function importDriveResults(all=false){
@@ -4573,26 +4586,29 @@ async function importDriveResults(all=false){
  const opts=all?[...$('grade-result-drive-select').options]:[...$('grade-result-drive-select').selectedOptions];
  if(!opts.length){notify('분석할 Drive 결과를 선택하세요.',true);return;}
  busy=true;cancel=false;$('grade-stop').disabled=false;$('grade-progressbar').max=opts.length;
- let ok=0,invalid=0,dups=0,missing=0,errors=0;
+ let ok=0,updated=0,invalid=0,missing=0,errors=0;
  for(let i=0;i<opts.length;i++){
   if(cancel)break;
   const opt=opts[i],meta=parseIdentity(opt.text);
   try{
    if(!meta.valid){errors++;continue;}
-   if(resultsById.has(calcId(meta))&&Number(resultsById.get(calcId(meta)).ruleVersion)>=5&&!resultsById.get(calcId(meta)).review?.length&&!resultsById.get(calcId(meta)).wpReview&&!resultsById.get(calcId(meta)).legacy){dups++;continue;}
    const scene=scenarioMap.get(meta.scenario);
    if(!scene){missing++;continue;}
    const result=await addRecord(meta,await driveData(REPLAY_SCRIPT_URL,opt.value),scene);
-   if(result==='ok'||result==='updated')ok++;else if(result==='excluded')invalid++;else dups++;
+   if(result==='ok')ok++;else if(result==='updated')updated++;else if(result==='excluded')invalid++;
   }catch(err){errors++;console.warn('Drive result',opt.text,err);}
   if(i%2===0||i===opts.length-1){$('grade-progressbar').value=i+1;
-   notify(`Drive 분석 ${i+1}/${opts.length} · 유효 ${ok} · 제외 ${invalid} · 미시나리오 ${missing} · 중복 ${dups} · 오류 ${errors}`);
+   notify(`Drive 분석 ${i+1}/${opts.length} · 유효 ${ok} · 제외 ${invalid} · 미시나리오 ${missing} · 기존 갱신 ${updated} · 오류 ${errors}`);
    if(i%50===0) {persist();render();}
    if(i%5===0) await pauseUI();
   }
  }
+ const interrupted=cancel;
  busy=false;$('grade-stop').disabled=true;$('grade-progressbar').value=0;persist();render();
- notify(`Drive 결과 ${cancel?'중단':'완료'}: 유효 ${ok} · 제외 ${invalid} · 미시나리오 ${missing} · 중복 ${dups} · 오류 ${errors}`);
+ if(!interrupted&&records.length){
+  notify(`Drive 신규 ${ok} · 갱신 ${updated} · 제외 ${invalid} · 미시나리오 ${missing} · 오류 ${errors} · 보관된 모든 시행 재계산 중`);
+  await reanalyzeAll(null,true);
+ }else notify(`Drive 결과 ${interrupted?'중단':'완료'}: 신규 ${ok} · 갱신 ${updated} · 제외 ${invalid} · 미시나리오 ${missing} · 오류 ${errors}${interrupted?' · 전체 재계산 미실시':''}`);
 }
 function selectedSettingsScenario(){
  const keys=allScenarioKeys();
@@ -4892,13 +4908,13 @@ function createGradeWorkbook(){
  for(const s of stud){
   const c=courseForStudent(s.sid),classes=classesForStudent(s.sid).join(',');
   const credited=new Set(['001',...c.keys]);
-  summary.push([s.sid,s.name,classes,rankBySid.get(s.sid)||null,c.mid,c.final,c.total,...keys.map(k=>credited.has(k)?scenarioGrade(s.sid,k).score:'성적 미반영'),...keys.map(k=>scenarioGrade(s.sid,k).real),...keys.map(k=>runsOf(s.sid,k).length),...keys.map(k=>scenarioGrade(s.sid,k).averagedCount)]);
+  summary.push([s.sid,s.name,classes,rankBySid.get(s.sid)||null,c.mid,c.final,c.total,...keys.map(k=>credited.has(k)?(scenarioGrade(s.sid,k).score??(classes?0:null)):'성적 미반영'),...keys.map(k=>scenarioGrade(s.sid,k).real),...keys.map(k=>runsOf(s.sid,k).length),...keys.map(k=>scenarioGrade(s.sid,k).averagedCount)]);
  }
  const byClass=[['수업명','학번','이름','수강 상태','중간 001','기말','종합','기말 시나리오','미응시',...keys.map(k=>`${k} 수업 반영점수`)]];
  for(const c of courseNames())for(const s of stud.filter(s=>classesForStudent(s.sid).includes(c))){
   const m=courseForStudent(s.sid,c),student=(config.rosters[c]?.students||[]).find(x=>x.sid===s.sid);
   const credited=new Set(['001',...m.keys]);
-  byClass.push([c,s.sid,s.name,student?.status||'',m.mid,m.final,m.total,m.keys.join(','),m.missing.join(','),...keys.map(k=>credited.has(k)?scenarioGrade(s.sid,k).score:'성적 미반영')]);
+  byClass.push([c,s.sid,s.name,student?.status||'',m.mid,m.final,m.total,m.keys.join(','),m.missing.join(','),...keys.map(k=>credited.has(k)?(scenarioGrade(s.sid,k).score??0):'성적 미반영')]);
  }
  const runs=[['학번','이름','시나리오','시행일자','원점수','평가 상태','제외 사유','훈련 인정 횟수','배율','참고 대표시행','자료 파일','본선 기록 수','분석 시간(초)','속도기준(kn)','관측 최대속도(kn)','최종WP 거리(NM)','연속공백 최대(초)','비고','상위10 평균 반영','상위10 평균 순위','시나리오 가산 전 평균']];
  const featSheet=[['학번','이름','시나리오','시행일자','특성번호','특성명','원시값','단위','특성점수(100점)','가중치','평가 선택','평가 상태']];
@@ -4938,6 +4954,11 @@ function init(){
  bind('grade-load-scenarios','click',()=>$('grade-scenario-files').click());
  bind('grade-scenario-files','change',async e=>{await importScenarios([...e.target.files]);e.target.value='';});
  bind('grade-load-results','click',()=>$('grade-result-files').click());
+ bind('grade-reset-calculation','click',()=>{
+  if(busy){notify('이미 분석 작업이 진행 중입니다.',true);return;}
+  if(!records.length){notify('재계산할 학생 시행 기록이 없습니다.',true);return;}
+  resetPopulationCache();void reanalyzeAll(null,true);
+ });
  bind('grade-load-folder','click',()=>$('grade-folder-files').click());
  const readResults=async e=>{await importResults([...e.target.files]);e.target.value='';};
  bind('grade-result-files','change',readResults);bind('grade-folder-files','change',readResults);
