@@ -2482,6 +2482,11 @@
     const packed = JSON.parse(dataElement.textContent);
     dataElement.remove();
     const unitsPerMetre = 400 / 1852;
+    // Visual relief only: keep the chart's horizontal position/extent unchanged,
+    // but lift sea-level land and exaggerate chart-derived elevations so the
+    // coastline and mountains remain legible from the ship-handling camera.
+    const LAND_VERTICAL_EXAGGERATION = 3.0;
+    const LAND_MIN_FREEBOARD_METRES = 5.0;
     const degreesToRadians = Math.PI / 180;
     const baseLon = packed.origin[0], baseLat = packed.origin[1];
     const baseCosLat = Math.cos(baseLat * degreesToRadians);
@@ -2493,6 +2498,10 @@
     const shallowRoot = new THREE.Group();
     shallowRoot.name = 'Chart_shallow_water_tints';
     terrainRoot.add(landRoot, shallowRoot);
+    // Apply the relief transform to land only. Shallow-water tint geometry,
+    // vessel positions, routes, physics and the horizontal chart scale remain untouched.
+    landRoot.scale.set(1, LAND_VERTICAL_EXAGGERATION, 1);
+    landRoot.position.y = LAND_MIN_FREEBOARD_METRES;
     scene.add(terrainRoot);
 
     const landMaterial = new THREE.MeshLambertMaterial({
@@ -2534,7 +2543,10 @@
     const state = {
         status: 'loading', progress: 0, error: null, origin: { lat: baseLat, lon: baseLon },
         charts: packed.charts, statistics: packed.statistics, buildMilliseconds: 0,
-        waterVisibility: 'dry-land-stencil'
+        waterVisibility: 'dry-land-stencil',
+        horizontalScale: 1.0,
+        verticalExaggeration: LAND_VERTICAL_EXAGGERATION,
+        minimumLandFreeboardMetres: LAND_MIN_FREEBOARD_METRES
     };
     let startGeneration = 0;
     let lastNight = null;
@@ -2718,6 +2730,10 @@
                 y: heightMetres * unitsPerMetre,
                 z: -(lat - origin.lat) * 60 * 400
             };
+        },
+        displayedLandHeightToWorldY(heightMetres = 0) {
+            return (LAND_MIN_FREEBOARD_METRES +
+                Math.max(0, Number(heightMetres) || 0) * LAND_VERTICAL_EXAGGERATION) * unitsPerMetre;
         }
     });
 })();
