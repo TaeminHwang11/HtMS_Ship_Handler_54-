@@ -3656,7 +3656,7 @@ const FEATURES=[
  {id:'underSafe',name:'안전거리 미달 척수',unit:'척',area:'통과 안전성',formula:'실제 최소 통과거리가 시나리오별 안전거리 미만인 타선 수',direction:'lower',mode:'natural',bad:15,good:0},
  {id:'deficit',name:'안전거리 부족 총량',unit:'NM',area:'통과 안전성',formula:'모든 타선에 대해 max(0, 안전거리−최소 실제거리) 합산',direction:'lower',mode:'natural',bad:3,good:0},
  {id:'minCPA',name:'최소 통과거리',unit:'NM',area:'통과 안전성',formula:'각 타선과의 관측 최소거리 중 최솟값',direction:'higher',mode:'manual',bad:0,good:0.6},
- {id:'meanCPA',name:'평균 통과거리',unit:'NM',area:'통과 안전성',formula:'원시값: 각 타선의 관측 최소거리 평균. 채점: |평균 통과거리 − 시나리오 안전거리| (작을수록 고득점)',direction:'lower',mode:'manual',bad:1,good:0},
+ {id:'meanCPA',name:'평균 통과거리',unit:'NM',area:'통과 안전성',formula:'원시값: 각 타선의 관측 최소거리 평균(추출 방식 유지). 채점: 평균 통과거리가 클수록 고득점',direction:'higher',mode:'manual',bad:0,good:1},
  {id:'closeSeconds',name:'실제 근접 노출시간',unit:'초',area:'통과 안전성',formula:'한 척 이상이 안전거리 미만인 시간의 합 (동시 중복 제외)',direction:'lower',mode:'natural',bad:100,good:0},
  {id:'riskSeconds',name:'예측위험 노출시간',unit:'초',area:'예측 위험',formula:'DCPA≤안전거리, 0≤TCPA≤기준시간 조건의 노출시간',direction:'lower',mode:'natural',bad:100,good:0},
  {id:'reentries',name:'위험 재진입횟수',unit:'회',area:'예측 위험',formula:'위험 해소가 10초 유지된 후 재진입한 타선별 횟수 합계',direction:'lower',mode:'manual',bad:12,good:0},
@@ -3668,7 +3668,7 @@ const FEATURES=[
 ];
 const FEAT=Object.fromEntries(FEATURES.map(f=>[f.id,f]));
 const createDefault=()=>({
- version:8,weights:Object.fromEntries(FEATURES.map(f=>[f.id,1])),
+ version:9,weights:Object.fromEntries(FEATURES.map(f=>[f.id,1])),
  ranges:Object.fromEntries(FEATURES.map(f=>[f.id,{mode:f.mode,good:f.good,bad:f.bad}])),
  scenarioRanges:{}, // Per-scenario feature scoring settings. Old global ranges are the fallback.
  
@@ -3808,18 +3808,26 @@ function renderCourseFilter(){
  $('grade-roster-status').innerHTML=`<b>${courseNames().length}개 수업 · ${registered.size}명 · 수강등록 ${totalRegistrations}건</b><div style="margin-top:5px">${courseNames().map(c=>`${esc(c)}: ${config.rosters[c].students.length}명`).join('<br>')||'수강생 Excel 파일을 불러오세요.'}</div>`;
 }
 
-// Mean-CPA grading v8: preserve saved mode and scale, but replace the old
-// directional raw CPA endpoints with 100 points at zero absolute deviation.
+// Mean-CPA grading v9: raw (not deviation) is the score input again.
+// Only v8 stored MANUAL endpoints were defined in absolute-deviation units;
+// rebase them into increasing raw-distance units. Older v7 and earlier
+// manual endpoints were already raw-distance units and stay unchanged.
 function upgradeMeanCPARanges(c,oldVersion){
- if(Number(oldVersion)>=8)return;
- const convert=range=>{
+ const version=Number(oldVersion)||4;
+ if(version<8||version>=9)return;
+ const convert=(range,base)=>{
   if(!range||typeof range!=='object')return;
   const a=num(range.good),b=num(range.bad),width=Math.abs(a-b);
-  range.good=0;
-  range.bad=(valid(width)&&width>1e-10)?width:1;
+  const span=(valid(width)&&width>1e-10)?width:1;
+  range.bad=base;
+  range.good=base+span;
  };
- convert(c.ranges?.meanCPA);
- for(const ranges of Object.values(c.scenarioRanges||{}))convert(ranges?.meanCPA);
+ // The common range has no unique scenario safety distance.
+ convert(c.ranges?.meanCPA,0);
+ for(const [scenario,ranges] of Object.entries(c.scenarioRanges||{})){
+  const safety=num(c.scenarios?.[scenario]?.safe);
+  convert(ranges?.meanCPA,valid(safety)?safety:0);
+ }
 }
 const STORAGE_KEY='htms_student_grading_v4'; // Keep v4 key to migrate saved classes, attempts and grades.
 let config=createDefault(),records=[],scenarioMap=new Map(),pending=[],busy=false,cancel=false,expandedSid='',currentTab='features',storageWarning=false,sourceStorageWarning=false;
@@ -3909,7 +3917,7 @@ function restore(){
    config.rules.requireGoal=false;
   }
   upgradeMeanCPARanges(config,oldVersion);
-  config.version=8;
+  config.version=9;
   records=(Array.isArray(s.records)?s.records:[]).filter(r=>r&&r.id&&r.sid&&r.scenario).map(migrateLegacyRun);
   resultsById.clear();records.forEach(r=>resultsById.set(r.id,r));
   scenarioMap=new Map((s.scenarios||[]).filter(x=>Array.isArray(x)&&x.length===2));
@@ -4148,13 +4156,11 @@ function analyzeRun(meta,data,scenario){
   firstSpeed:os[0].sog,scenarioSpeed:num(scenario.os?.spd),
   estimatedTargets:tgts.some(t=>t.route.segments.length),sourceScenario:scenario.filename};
 }
-// The stored/raw meanCPA is unchanged; only its SCORE input becomes the
-// absolute deviation from this run's configurable scenario safety distance.
+// Keep all 13 score inputs on their existing raw scales.
+// In particular, meanCPA rises monotonically with its measured raw value;
+// no absolute-deviation conversion is applied to meanCPA.
 function metricScoreInput(run,fid){
- const raw=run.raw?.[fid];
- if(fid!=='meanCPA'||!valid(raw))return raw;
- const reference=num(cfgScenario(run.scenario).safe);
- return valid(reference)?Math.abs(raw-reference):NaN;
+ return run.raw?.[fid];
 }
 function naturalBounds(run,feat){
  const total=run.targetCount;
@@ -4341,8 +4347,11 @@ function visibleStudents(){
  return current;
 }
 function scoreHTML(value){return valid(value)?`<span class="grade-strong">${format(value,1)}</span>`:'<span class="grade-neutral">—</span>';}
-function scenarioCell(sid,key){
- const g=scenarioGrade(sid,key),list=runsOf(sid,key);
+function scenarioCell(sid,key,countsForCourse=true){
+ const list=runsOf(sid,key);
+ // Keep the underlying run scores for analysis, but never display them as course grades.
+ if(!countsForCourse)return `<span class="grade-neutral" title="선택한 수업의 중간·기말 성적에 포함되지 않는 시나리오">성적 미반영</span>${list.length?`<span class="grade-attempt">기록 ${list.length}회 보존</span>`:''}`;
+ const g=scenarioGrade(sid,key);
  if(!list.length)return '<span class="grade-neutral">—</span>';
  const excluded=list.filter(r=>r.invalid?.length).length;
  if(g.score===null){
@@ -4356,7 +4365,13 @@ function scenarioCell(sid,key){
 }
 function renderTable(){
  const allKeys=allScenarioKeys(),filter=$('grade-exam-filter').value;
- const displayed=allKeys.filter(key=>filter==='ALL'||(filter==='MID'?key==='001':key!=='001'));
+ const chosenCourse=$('grade-class-filter').value;
+ // A particular course's gradebook must show only its actual assessment scenarios.
+ // The ALL view retains the full scenario inventory for audit, with non-credit runs labeled below.
+ const courseKeys=chosenCourse!=='ALL'&&chosenCourse!=='NONE'
+  ?new Set(['001',...keyForClass(chosenCourse)]):null;
+ const displayed=allKeys.filter(key=>(!courseKeys||courseKeys.has(key))&&
+  (filter==='ALL'||(filter==='MID'?key==='001':key!=='001')));
  const arr=visibleStudents();
  const stats=$('grade-stats'),validStudents=arr.filter(s=>valid(s.course.total)).length;
  stats.innerHTML=`<span>학생 <b>${students().length}</b>명</span><span>현재 보기 <b>${arr.length}</b>명</span><span>시행 <b>${records.length}</b>회</span><span>평가 유효 <b>${records.filter(r=>runScore(r)!==null).length}</b>회</span><span>종합점수 산출 <b>${validStudents}</b>명</span>`;
@@ -4368,7 +4383,8 @@ function renderTable(){
   const tr=document.createElement('tr');tr.dataset.sid=s.sid;
   if(expandedSid===s.sid)tr.className='grade-selected';
   const assigned=classesForStudent(s.sid),courses=s.course;
-  tr.innerHTML=`<td>${esc(s.sid)}</td><td>${esc(s.name)}</td><td>${assigned.length?esc(assigned.join(', ')):'<span class="grade-muted">미등록</span>'}</td><td>${s.rank||'—'}</td><td>${scoreHTML(courses.mid)}</td>${displayed.map(k=>`<td>${scenarioCell(s.sid,k)}</td>`).join('')}<td>${scoreHTML(courses.final)}${courses.missing.length?`<span class="grade-attempt">미응시 ${courses.missing.length}개</span>`:''}</td><td>${scoreHTML(courses.total)}</td>`;
+  const credited=new Set(['001',...courses.keys]);
+  tr.innerHTML=`<td>${esc(s.sid)}</td><td>${esc(s.name)}</td><td>${assigned.length?esc(assigned.join(', ')):'<span class="grade-muted">미등록</span>'}</td><td>${s.rank||'—'}</td><td>${scoreHTML(courses.mid)}</td>${displayed.map(k=>`<td>${scenarioCell(s.sid,k,credited.has(k))}</td>`).join('')}<td>${scoreHTML(courses.final)}${courses.missing.length?`<span class="grade-attempt">미응시 ${courses.missing.length}개</span>`:''}</td><td>${scoreHTML(courses.total)}</td>`;
   tr.addEventListener('dblclick',()=>{expandedSid=s.sid;render();$('grade-student-detail').scrollTop=0;});
   fragment.appendChild(tr);
  }
@@ -4378,8 +4394,8 @@ function gradeMetricDetail(r){
  const enabled=cfgScenario(r.scenario).enabled;
  return FEATURES.filter(f=>enabled.includes(f.id)).map(f=>{
   const raw=r.raw?.[f.id],score=featureScore(r,f.id);
-  const deviation=f.id==='meanCPA'?metricScoreInput(r,f.id):NaN;
-  const meanTip=f.id==='meanCPA'&&valid(deviation)?` title="기준 ${format(num(cfgScenario(r.scenario).safe),2)} NM · 절대편차 ${format(deviation,3)} NM (편차가 작을수록 고득점)"`:'';
+  const clearance=f.id==='meanCPA'&&valid(raw)?raw-num(cfgScenario(r.scenario).safe):NaN;
+  const meanTip=f.id==='meanCPA'&&valid(clearance)?` title="시나리오 안전거리 ${format(num(cfgScenario(r.scenario).safe),2)} NM · 기준 대비 ${clearance>=0?'+':''}${format(clearance,3)} NM (평균 통과거리가 클수록 고득점)"`:'';
   return `<div class="grade-metric"${meanTip}><span>${esc(f.name)}</span><span>${valid(raw)?format(raw,2)+' '+f.unit:'평가 불가'} &nbsp; <b>${score===null?'—':format(score,1)+'점'}</b></span></div>`;
  }).join('')||'<div class="grade-muted">활성화된 평가특성이 없습니다.</div>';
 }
@@ -4389,13 +4405,16 @@ function renderDetail(){
   holder.innerHTML='<div class="grade-muted">학생 행을 더블클릭하면 해당 학생의 모든 시나리오 시행, 평가항목, 원시값과 점수를 확인할 수 있습니다.</div>';return;
  }
  const s=students().find(s=>s.sid===expandedSid),classes=classesForStudent(s.sid),arr=records.filter(r=>r.sid===expandedSid).sort((a,b)=>a.scenario.localeCompare(b.scenario)||b.stamp.localeCompare(a.stamp));
+ const currentCourse=$('grade-class-filter').value;
+ const credited=new Set(['001',...courseForStudent(s.sid,currentCourse==='NONE'?'ALL':currentCourse).keys]);
  holder.innerHTML=`<div class="grade-mini-head"><h3>${esc(s.sid)} · ${esc(s.name)} — 총 ${arr.length}회</h3><div class="grade-muted">수강 수업 ${classes.length?esc(classes.join(', ')):'명단 미등록'} · 반/가중치/점수환산은 상단 [평가기준·설정]에서 변경</div><button class="grade-btn" id="grade-close-detail">상세 접기</button></div>
  <div class="grade-run-grid">${arr.map(r=>{
   const rawScore=runScore(r),g=scenarioGrade(s.sid,r.scenario),checked=r.id===g.representative?.id,status=runStatus(r);
+  const countsForCourse=credited.has(r.scenario);
   const averageRank=g.averagedRuns.findIndex(item=>item.id===r.id)+1;
   const meta=`${r.date?.slice(0,4)||''}-${r.date?.slice(4,6)||''}-${r.date?.slice(6)||''} ${r.clock?.slice(0,2)||''}:${r.clock?.slice(2,4)||''}`;
   return `<details class="grade-run" ${r.id===g.representative?.id?'open':''}>
-  <summary><strong>${esc(r.scenario)}</strong> · ${esc(meta)} · <b>${rawScore===null?esc(status):format(rawScore,1)+'점'}</b>${averageRank?` · <span class="grade-good">평균 반영 ${averageRank}/${g.averagedCount}</span>`:''}${checked&&rawScore!==null?' · <span class="grade-muted">참고 대표 시행</span>':''}
+  <summary><strong>${esc(r.scenario)}</strong> · ${esc(meta)} · <b>${rawScore===null?esc(status):format(rawScore,1)+'점'}</b>${countsForCourse&&averageRank?` · <span class="grade-good">평균 반영 ${averageRank}/${g.averagedCount}</span>`:''}${!countsForCourse?' · <span class="grade-muted">수업 성적 미반영 (기록만 보존)</span>':''}${checked&&rawScore!==null?' · <span class="grade-muted">참고 대표 시행</span>':''}
    ${r.invalid.length?`<span class="grade-error"> · ${esc(r.invalid.join(' / '))}</span>`:''}${r.review?.length?`<span class="grade-neutral"> · ${esc(r.review.join(' / '))}</span>`:''}
   </summary><div class="grade-note" style="margin-top:8px">기록시간 ${formatTime(r.duration)} · 관측시간 ${formatTime(r.observedSeconds)} · 최대 기록간격 ${format(r.longGap,1)}초 · 안전거리 ${format(r.safe,2)} NM · 타선 ${r.targetCount}척 · 최종 WP 거리 ${format(r.goalDist,2)} NM · 시나리오 ${esc(r.sourceScenario||'')}</div>
   ${r.warning?.length?`<div class="grade-note">${r.warning.map(esc).join(' · ')}</div>`:''}
@@ -4568,7 +4587,7 @@ function settingsFeatures(){
  return `<p class="grade-help"><b>시나리오별 환산 기준:</b> 학생 분포는 <b>같은 시나리오</b>의 평가 유효 시행에서만 최솟값·최댓값을 계산합니다(반복 유효 시행 포함). 001/001S/001L/002/003/004를 서로 섞지 않습니다. <b>분포 반영</b>은 아래에서 선택한 시나리오의 현재 분포를 직접입력 기준으로 고정하며 다른 시나리오에는 영향을 주지 않습니다. 가중치는 모든 시나리오에 공통 적용됩니다.</p>
  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0"><label for="grade-settings-scenario" style="font-size:12px;font-weight:700;color:#c6e8f1">환산 기준을 확인·설정할 시나리오</label><select id="grade-settings-scenario" style="width:175px">${allScenarioKeys().map(k=>`<option value="${esc(k)}" ${key===k?'selected':''}>${esc(k)}</option>`).join('')}</select><span class="grade-muted">선택 시나리오: ${esc(key)} · 자연범위/학생 분포/직접입력 지정 가능</span></div>
  <table class="grade-settings-table"><thead><tr><th>평가특성 (마우스를 올리면 설명)</th><th>단위</th><th>공통 가중치</th><th>${esc(key)} 환산방식</th><th>100점 원시값</th><th>0점 원시값</th><th>${esc(key)} 유효 시행 최소~최대</th><th>${esc(key)} 분포 고정</th></tr></thead><tbody>${FEATURES.map(settingRow).join('')}</tbody></table>
- <p class="grade-help"><b>평균 통과거리:</b> 원시값(NM)은 유지하며, 점수 및 학생분포/분포 반영/직접입력 기준은 |평균 통과거리 − 해당 시나리오 안전거리|의 절대편차(NM)입니다. 편차 0이 최고점이며 양쪽 방향 모두 동일하게 감점합니다. 이 특성의 100점·0점 입력란과 분포 범위는 원시 통과거리가 아닌 <b>절대편차</b>를 뜻합니다. 안전거리는 '시나리오별 항목'에서 설정합니다.</p><p class="grade-help">선택한 시나리오에 개별 설정이 없으면 기존 공통 환산설정을 그대로 사용합니다. <b>학생 분포</b>는 파일 추가·삭제 시 자동 갱신되며, 최솟값과 최댓값이 동일하거나 유효 자료가 2회 미만이면 그 특성의 분포 점수는 계산하지 않습니다.</p>`;
+ <p class="grade-help"><b>평균 통과거리:</b> 타선별 최소거리의 평균을 구하는 원시값 추출 방식은 그대로 유지합니다. <b>평균 통과거리가 클수록 높은 점수</b>를 받으며, 기준 안전거리보다 가까운 쪽이 더 유리해지는 절대편차 채점은 사용하지 않습니다. 학생분포/분포 반영/직접입력의 범위는 모두 <b>원시 평균 통과거리(NM)</b>를 뜻합니다. 시나리오 안전거리는 '시나리오별 항목'에서 별도로 설정하며 안전거리 미달 관련 평가특성은 기존대로 유지합니다.</p><p class="grade-help">선택한 시나리오에 개별 설정이 없으면 기존 공통 환산설정을 그대로 사용합니다. <b>학생 분포</b>는 파일 추가·삭제 시 자동 갱신되며, 최솟값과 최댓값이 동일하거나 유효 자료가 2회 미만이면 그 특성의 분포 점수는 계산하지 않습니다.</p>`;
 }
 function settingsScenarios(){
  const keys=allScenarioKeys();
@@ -4630,7 +4649,7 @@ function settingsClasses(){
  if(!names.length)return info+'<p class="grade-help">아직 수강생 Excel이 등록되지 않았습니다. 왼쪽의 수강생 명단 불러오기를 이용하세요.</p>';
  return info+names.map(c=>{
   const r=config.rosters[c],mode=courseMode(c),p=config.coursePolicies[c]||{};
-  const modes=[['alpha','001 뒤 알파벳이 붙는 시나리오'],['number','001이 아닌 숫자 시나리오'],['all','모든 기말 시나리오'],['custom','선택한 시나리오만']];
+  const modes=[['alpha','001 뒤 알파벳이 붙는 시나리오'],['number','001이 아닌 모든 숫자 시나리오 (추가분도 포함)'],['all','모든 기말 시나리오'],['custom','선택한 시나리오만']];
   return `<div class="grade-roster-box"><div class="grade-mini-head"><strong>${esc(c)} · ${r.students.length}명</strong><button class="grade-btn" type="button" data-remove-course="${esc(c)}">수업 삭제</button></div>
   <small>명단 파일: ${esc(r.file)}</small>
   <div class="grade-grid" style="margin-top:8px"><label class="grade-field">기말고사 평가 시나리오<select data-course-mode="${esc(c)}">${modes.map(([v,n])=>`<option value="${v}" ${mode===v?'selected':''}>${n}</option>`).join('')}</select></label></div>
@@ -4771,14 +4790,14 @@ async function readBackup(file,kind){
     training:{...defaults.training,...data.training},rules:{...defaults.rules,...data.rules},exams:{...defaults.exams,...data.exams}};
    if(Number(data.version||4)<5){config.rules.speedMargin=10;config.rules.requireGoal=false;config.rules.goalRadiusNM=.3;}
    upgradeMeanCPARanges(config,Number(data.version)||4);
-   config.version=8;
+   config.version=9;
   }else{
    if(!Array.isArray(data?.records)||!data?.config)throw new Error('성적 데이터 백업이 아닙니다.');
    if(!confirm(`기존 시행 ${records.length}회를 백업의 ${data.records.length}회로 대체하시겠습니까?`))return;
    config={...createDefault(),...data.config};
    if(Number(data.config.version||4)<5){config.rules={...config.rules,speedMargin:10,requireGoal:false,goalRadiusNM:.3};}
    upgradeMeanCPARanges(config,Number(data.config.version)||4);
-   config.version=8;records=data.records.filter(r=>r.sid&&r.scenario&&r.id).map(migrateLegacyRun);
+   config.version=9;records=data.records.filter(r=>r.sid&&r.scenario&&r.id).map(migrateLegacyRun);
    scenarioMap=new Map((data.scenarios||[]).filter(x=>Array.isArray(x)&&x.length===2));
    resultsById.clear();records.forEach(r=>resultsById.set(r.id,r));
    if(Array.isArray(data.sourceOS)&&data.sourceOS.length){
@@ -4841,11 +4860,14 @@ function createGradeWorkbook(){
  const summary=[['학번','이름','수강 수업','전체 순위','중간고사 001','기말고사','종합점수',...keys.map(k=>`${k} 점수`),...keys.map(k=>`${k} 유효 시행횟수`),...keys.map(k=>`${k} 총 시행횟수`),...keys.map(k=>`${k} 평균 반영횟수`)]];
  for(const s of stud){
   const c=courseForStudent(s.sid),classes=classesForStudent(s.sid).join(',');
-  summary.push([s.sid,s.name,classes,rankBySid.get(s.sid)||null,c.mid,c.final,c.total,...keys.map(k=>scenarioGrade(s.sid,k).score),...keys.map(k=>scenarioGrade(s.sid,k).real),...keys.map(k=>runsOf(s.sid,k).length),...keys.map(k=>scenarioGrade(s.sid,k).averagedCount)]);
+  const credited=new Set(['001',...c.keys]);
+  summary.push([s.sid,s.name,classes,rankBySid.get(s.sid)||null,c.mid,c.final,c.total,...keys.map(k=>credited.has(k)?scenarioGrade(s.sid,k).score:'성적 미반영'),...keys.map(k=>scenarioGrade(s.sid,k).real),...keys.map(k=>runsOf(s.sid,k).length),...keys.map(k=>scenarioGrade(s.sid,k).averagedCount)]);
  }
- const byClass=[['수업명','학번','이름','수강 상태','중간 001','기말','종합','기말 시나리오','미응시']];
+ const byClass=[['수업명','학번','이름','수강 상태','중간 001','기말','종합','기말 시나리오','미응시',...keys.map(k=>`${k} 수업 반영점수`)]];
  for(const c of courseNames())for(const s of stud.filter(s=>classesForStudent(s.sid).includes(c))){
-  const m=courseForStudent(s.sid,c),student=(config.rosters[c]?.students||[]).find(x=>x.sid===s.sid);byClass.push([c,s.sid,s.name,student?.status||'',m.mid,m.final,m.total,m.keys.join(','),m.missing.join(',')]);
+  const m=courseForStudent(s.sid,c),student=(config.rosters[c]?.students||[]).find(x=>x.sid===s.sid);
+  const credited=new Set(['001',...m.keys]);
+  byClass.push([c,s.sid,s.name,student?.status||'',m.mid,m.final,m.total,m.keys.join(','),m.missing.join(','),...keys.map(k=>credited.has(k)?scenarioGrade(s.sid,k).score:'성적 미반영')]);
  }
  const runs=[['학번','이름','시나리오','시행일자','원점수','평가 상태','제외 사유','훈련 인정 횟수','배율','참고 대표시행','자료 파일','본선 기록 수','분석 시간(초)','속도기준(kn)','관측 최대속도(kn)','최종WP 거리(NM)','연속공백 최대(초)','비고','상위10 평균 반영','상위10 평균 순위','시나리오 가산 전 평균']];
  const featSheet=[['학번','이름','시나리오','시행일자','특성번호','특성명','원시값','단위','특성점수(100점)','가중치','평가 선택','평가 상태']];
