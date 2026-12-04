@@ -425,6 +425,38 @@
             "Models/GasCarrier1.glb"
         ];
 
+        // Vessel display scale follows the same 400 scenario units / NM basis as ECDIS.
+        // ContainerShip2 is the 350 m reference vessel; retained fishing craft are 30 m;
+        // the other retained merchant-vessel models use the ECDIS 200 m display standard.
+        const SCENARIO_UNITS_PER_METER = 400 / 1852;
+        const MODEL_DISPLAY_LENGTH_M = Object.freeze({
+            'ContainerShip2.glb': 350,
+            'FishingBoat1.glb': 30,
+            'PassengerShip1.glb': 200,
+            'BulkCarrier.glb': 200,
+            'GasCarrier1.glb': 200
+        });
+
+        function normalizedVesselTypeKey(typeName) {
+            return String(typeName || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        }
+
+        function isExplicitContainerShip2Type(typeName) {
+            const raw = normalizedVesselTypeKey(typeName);
+            return raw === 'containership2' || raw === 'containership2glb' ||
+                raw === 'container2' || raw === 'container2glb' ||
+                raw.endsWith('containership2glb') || raw.endsWith('container2glb');
+        }
+
+        function targetDisplayLengthMeters(typeName, modelFile) {
+            const raw = normalizedVesselTypeKey(typeName);
+            if (modelFile === 'FishingBoat1.glb' || raw.includes('fish')) return 30;
+            // Only a target explicitly identified as ContainerShip2 keeps the 350 m reference size.
+            // Generic Cargo Ship / Container Ship aliases that reuse this GLB remain 200 m.
+            if (modelFile === 'ContainerShip2.glb' && isExplicitContainerShip2Type(typeName)) return 350;
+            return 200;
+        }
+
         // Preserve scenario compatibility without loading any of the removed GLB files.
         // Old/related type names are redirected to one of the five retained models.
         function resolveRetainedModelFile(typeName, loadedFiles = []) {
@@ -1598,13 +1630,10 @@
 
                         rawModel.position.set(-center.x, -center.y, -center.z);
                         const fileName = filePath.split('/').pop();
-                        const maxDim = Math.max(size.x, size.y, size.z);
                         const horizontalLengthDim = Math.max(size.x, size.z);
-                        // ContainerShip2 only: 350 m LOA at 400 scenario units per nautical mile.
-                        // The other four retained models keep their existing display-size rule.
-                        const scale = fileName === 'ContainerShip2.glb'
-                            ? (350 * 400 / 1852) / Math.max(horizontalLengthDim, 1e-9)
-                            : 150 / maxDim;
+                        const displayLengthM = MODEL_DISPLAY_LENGTH_M[fileName] || 200;
+                        const displayLengthUnit = displayLengthM * SCENARIO_UNITS_PER_METER;
+                        const scale = displayLengthUnit / Math.max(horizontalLengthDim, 1e-9);
                         const wrapper = new THREE.Group();
                         wrapper.add(rawModel);
                         wrapper.scale.set(scale, scale, scale);
@@ -1612,6 +1641,8 @@
                         parsedModels[fileName] = {
                             group: wrapper,
                             height: size.y * scale,
+                            displayLengthM,
+                            displayLengthUnit,
                             sourceSize: { x: size.x, y: size.y, z: size.z },
                             usedOpaqueBounds: boundsInfo.usedOpaqueBounds
                         };
@@ -1710,10 +1741,13 @@
             const filesList = Object.keys(parsedModels);
             let targetIndex = 1;
 
-            function createTarget(x, z, hdg, spd, explicitFile = null, routeWaypoints = []) {
+            function createTarget(x, z, hdg, spd, explicitFile = null, routeWaypoints = [], scenarioType = null) {
                 const name = `Target ${targetIndex++}`; const tsGroup = new THREE.Group();
                 const randomFile = explicitFile && parsedModels[explicitFile] ? explicitFile : filesList[Math.floor(Math.random() * filesList.length)];
                 const tData = parsedModels[randomFile]; const tModel = tData.group.clone();
+                const desiredTargetLengthM = targetDisplayLengthMeters(scenarioType, randomFile);
+                const baseModelLengthM = Number(tData.displayLengthM) || 200;
+                tModel.scale.multiplyScalar(desiredTargetLengthM / Math.max(baseModelLengthM, 1e-9));
                 const tSaved = localStorage.getItem('model_calib_' + randomFile);
                 if(tSaved) { const c = JSON.parse(tSaved); tModel.position.copy(c.pos); tModel.rotation.set(c.rot.x, c.rot.y, c.rot.z); } else { tModel.position.set(0, 0, 0); tModel.rotation.set(0, 0, 0); }
                 
@@ -1746,7 +1780,7 @@
                     if (loadedScenarioConfig.targets) {
                         loadedScenarioConfig.targets.forEach(t => {
                             const explicitFile = t.type ? resolveRetainedModelFile(t.type, filesList) : null;
-                            createTarget(t.x ?? 0, t.z ?? -1000, t.hdg ?? 180, t.spd ?? 15, explicitFile, t.waypoints);
+                            createTarget(t.x ?? 0, t.z ?? -1000, t.hdg ?? 180, t.spd ?? 15, explicitFile, t.waypoints, t.type);
                         });
                     }
                     if (loadedScenarioConfig.environment) {
