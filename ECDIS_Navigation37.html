@@ -6034,7 +6034,7 @@ html,body{background:#292e31;font-family:Arial,'Malgun Gothic',sans-serif;color:
             onlineOwnShipType = String((data.os && data.os.type) || '');
             if (data.os) {
                 if (Number.isFinite(Number(data.os.hdg))) onlineOs.hdg = Number(data.os.hdg);
-                if (Number.isFinite(Number(data.os.spd))) onlineOs.spd = Number(data.os.spd);
+                if (Number.isFinite(Number(data.os.spd))) onlineOs.spd = clampValue(Number(data.os.spd), 0, 25);
             }
             onlineOs.cmdSpd = onlineOs.spd;
             onlineOs.sog = onlineOs.spd;
@@ -6438,6 +6438,17 @@ html,body{background:#292e31;font-family:Arial,'Malgun Gothic',sans-serif;color:
 
         window.addEventListener('keydown', e => {
             if (!onlineRunning || onlineFinished) return;
+            // Speed orders change only commanded STW; the existing surge model supplies inertia.
+            if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
+                // Keep draft/depth inputs and chart/waypoint selectors operable with their own keys.
+                if (e.defaultPrevented || e.target?.closest?.('input, select, textarea, [contenteditable]')) return;
+                e.preventDefault();
+                if (e.repeat) return;
+                const deltaKn = e.code === 'ArrowUp' ? 1 : -1;
+                onlineOs.cmdSpd = clampValue(Math.round((onlineOs.cmdSpd + deltaKn) * 1000) / 1000, 0, 25);
+                recordExperimentEvent('speed_key', { key: e.code, target_speed_kn: onlineOs.cmdSpd });
+                return;
+            }
             if (e.code === 'ArrowLeft' && !e.repeat) {
                 onlineOs.targetRudder = Math.max(-35, onlineOs.targetRudder - 5);
                 onlineOs.targetRudder = Math.round(onlineOs.targetRudder / 5) * 5;
